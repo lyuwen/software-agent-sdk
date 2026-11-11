@@ -8,10 +8,14 @@ import pytest
 from pydantic import SecretStr
 
 from openhands.sdk.agent import Agent
-from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.exceptions import (
+    ConversationRunError,
+    WebSocketConnectionError,
+)
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
 from openhands.sdk.conversation.secret_registry import SecretValue
 from openhands.sdk.conversation.visualizer import DefaultConversationVisualizer
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.workspace import RemoteWorkspace
@@ -1081,4 +1085,68 @@ class TestRemoteConversation:
             ]
         )
         assert final_sync_calls > initial_sync_calls
+        assert conversation._state._cached_state is None
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_initialization_wires_reconnect_handler(self, mock_ws_client):
+        """The WebSocket client must be given the reconnect handler."""
+        self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+
+        on_reconnect = mock_ws_client.call_args.kwargs["on_reconnect"]
+        assert on_reconnect == conversation._on_ws_reconnect
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_initialization_propagates_websocket_failure_reason(self, mock_ws_client):
+        """A failed subscription surfaces the recorded close reason."""
+        self.setup_mock_client()
+        mock_ws_instance = Mock()
+        mock_ws_instance.wait_until_ready.return_value = False
+        mock_ws_instance.failure_reason = (
+            "WebSocket message too big (close code 1009) for conversation x"
+        )
+        mock_ws_client.return_value = mock_ws_instance
+
+        with pytest.raises(WebSocketConnectionError, match="1009"):
+            RemoteConversation(agent=self.agent, workspace=self.workspace)
+
+        mock_ws_instance.stop.assert_called_once()
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_on_ws_reconnect_reconciles_events_and_invalidates_state(
+        self, mock_ws_client
+    ):
+        """Reconnect reconciles events from REST and drops the cached state."""
+        mock_client_instance = self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent, workspace=self.workspace, enable_websocket=False
+        )
+        conversation._state._cached_state = {"execution_status": "running"}
+
+        server_events = [
+            ConversationStateUpdateEvent(key=f"key-{i}", value={"i": i}).model_dump()
+            for i in range(2)
+        ]
+        original_side_effect = mock_client_instance.request.side_effect
+
+        def request_side_effect(method, url, **kwargs):
+            if method == "GET" and "/events/search" in url:
+                return self.create_mock_events_response(server_events)
+            return original_side_effect(method, url, **kwargs)
+
+        mock_client_instance.request.side_effect = request_side_effect
+
+        conversation._on_ws_reconnect()
+
+        assert len(conversation.state.events) == 2
         assert conversation._state._cached_state is None
