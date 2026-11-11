@@ -92,8 +92,15 @@ class WebSocketCallbackClient:
     conversation_id: str
     callback: ConversationCallbackType
     api_key: str | None
+    max_message_size: int | None
     _thread: threading.Thread | None
     _stop: threading.Event
+
+    # Maximum size (bytes) of an incoming WebSocket message. Set to None to
+    # allow arbitrarily large events: a single observation can embed whole
+    # files or multi-MB command output, and the websockets default (1 MiB)
+    # would reject the frame with close code 1009 and kill the event stream.
+    max_message_size: int | None = None
 
     def __init__(
         self,
@@ -101,11 +108,13 @@ class WebSocketCallbackClient:
         conversation_id: str,
         callback: ConversationCallbackType,
         api_key: str | None = None,
+        max_message_size: int | None = None,
     ):
         self.host = host
         self.conversation_id = conversation_id
         self.callback = callback
         self.api_key = api_key
+        self.max_message_size = max_message_size
         self._thread = None
         self._stop = threading.Event()
 
@@ -146,7 +155,9 @@ class WebSocketCallbackClient:
         delay = 1.0
         while not self._stop.is_set():
             try:
-                async with websockets.connect(ws_url) as ws:
+                async with websockets.connect(
+                    ws_url, max_size=self.max_message_size
+                ) as ws:
                     delay = 1.0
                     async for message in ws:
                         if self._stop.is_set():
@@ -188,11 +199,9 @@ class RemoteEventsList(EventsListBase):
         # Initial fetch to sync existing events
         self._do_full_sync()
 
-    def _do_full_sync(self) -> None:
-        """Perform a full sync with the remote API."""
-        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
-
-        events = []
+    def _fetch_all_events(self) -> list[Event]:
+        """Fetch every event of this conversation from the REST API."""
+        events: list[Event] = []
         page_id = None
 
         while True:
@@ -214,9 +223,33 @@ class RemoteEventsList(EventsListBase):
                 break
             page_id = data["next_page_id"]
 
-        self._cached_events = events
-        self._cached_event_ids.update(e.id for e in events)
-        logger.debug(f"Full sync completed, {len(events)} events cached")
+        return events
+
+    def sync(self) -> int:
+        """Download all conversation events from the agent server.
+
+        The WebSocket stream is best effort: events can be missed when the
+        socket is not subscribed yet (e.g. the initial user message) or when it
+        drops mid-run. This method fetches the complete event log through the
+        REST API instead, without depending on the WebSocket, and replaces the
+        local cache with it.
+
+        Call it after a run (or whenever the stream may have missed events) to
+        make the local event list authoritative. Returns the number of events
+        currently cached.
+        """
+        events = self._fetch_all_events()
+        with self._lock:
+            self._cached_events = events
+            self._cached_event_ids = {e.id for e in events}
+        logger.debug(f"Synced {len(events)} events for {self._conversation_id}")
+        return len(events)
+
+    def _do_full_sync(self) -> None:
+        """Perform a full sync with the remote API (see :meth:`sync`)."""
+        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
+        self.sync()
+        logger.debug(f"Full sync completed, {len(self)} events cached")
 
     def add_event(self, event: Event) -> None:
         """Add a new event to the local cache (called by WebSocket callback)."""
@@ -456,6 +489,7 @@ class RemoteConversation(BaseConversation):
             type[ConversationVisualizerBase] | ConversationVisualizerBase | None
         ) = DefaultConversationVisualizer,
         secrets: Mapping[str, SecretValue] | None = None,
+        enable_websocket: bool = True,
         **_: object,
     ) -> None:
         """Remote conversation proxy that talks to an agent server.
@@ -479,6 +513,10 @@ class RemoteConversation(BaseConversation):
                        - ConversationVisualizerBase instance: Use custom visualizer
                        - None: No visualization
             secrets: Optional secrets to initialize the conversation with
+            enable_websocket: Whether to stream events over a WebSocket. When
+                       False, the local event list is only refreshed by
+                       :meth:`RemoteConversation.sync` (REST API) -- useful when
+                       the WebSocket stream cannot be relied upon.
         """
         super().__init__()  # Initialize base class with span tracking
         self.agent = agent
@@ -588,14 +626,19 @@ class RemoteConversation(BaseConversation):
         # Compose all callbacks into a single callback
         composed_callback = BaseConversation.compose_callbacks(self._callbacks)
 
-        # Initialize WebSocket client for callbacks
-        self._ws_client = WebSocketCallbackClient(
-            host=self.workspace.host,
-            conversation_id=str(self._id),
-            callback=composed_callback,
-            api_key=self.workspace.api_key,
-        )
-        self._ws_client.start()
+        # Initialize WebSocket client for callbacks unless the caller opted out
+        # of WebSocket event streaming (in which case sync() is the only way to
+        # update the local event list).
+        if enable_websocket:
+            self._ws_client = WebSocketCallbackClient(
+                host=self.workspace.host,
+                conversation_id=str(self._id),
+                callback=composed_callback,
+                api_key=self.workspace.api_key,
+            )
+            self._ws_client.start()
+        else:
+            self._ws_client = None
 
         # Initialize secrets if provided
         if secrets:
@@ -738,6 +781,40 @@ class RemoteConversation(BaseConversation):
 
         if blocking:
             self._wait_for_run_completion(poll_interval, timeout)
+            # The WebSocket event stream is best effort (it can lose events
+            # while the client is still subscribing or if the socket drops), so
+            # refresh the local history from the authoritative REST event store
+            # before returning. This keeps callers that dump the conversation
+            # (e.g. benchmarks) from observing a truncated history.
+            try:
+                self.sync()
+            except Exception:
+                logger.warning(
+                    "Failed to sync conversation events after run", exc_info=True
+                )
+
+    def sync(self) -> int:
+        """Download all conversation events and state from the agent server.
+
+        Unlike the WebSocket stream this only uses the REST API, so it is not
+        affected by missed events (e.g. the initial user message when the
+        socket was not yet subscribed, or events produced while the socket was
+        disconnected). The local event list is replaced with the server's full
+        event log and the cached conversation state is invalidated so it is
+        refetched on next access.
+
+        Call it after a run, or from a polling loop when WebSocket event
+        streaming is disabled (``enable_websocket=False``).
+
+        Returns:
+            The number of events in the conversation after the sync.
+        """
+        count: int = self._state.events.sync()
+        with self._state._lock:
+            # Force the state (status, stats, token usages) to be refetched from
+            # the REST API instead of the stale streamed snapshot.
+            self._state._cached_state = None
+        return count
 
     def _wait_for_run_completion(
         self,

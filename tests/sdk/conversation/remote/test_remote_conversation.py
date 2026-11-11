@@ -992,3 +992,85 @@ class TestRemoteConversation:
 
         # Verify trailing slash was removed and workspace host was normalized
         assert conversation.workspace.host == "http://localhost:8000"
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_enable_websocket_false_skips_websocket_client(self, mock_ws_client):
+        """enable_websocket=False must not start a WebSocket client."""
+        self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent,
+            workspace=self.workspace,
+            enable_websocket=False,
+        )
+
+        mock_ws_client.assert_not_called()
+        assert conversation._ws_client is None
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_sync_downloads_events_and_invalidates_state(self, mock_ws_client):
+        """sync() must use REST only and refresh events and cached state."""
+        from openhands.sdk.event.conversation_state import (
+            ConversationStateUpdateEvent,
+        )
+
+        mock_client_instance = self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent, workspace=self.workspace, enable_websocket=False
+        )
+        # Simulate a stale state cache populated by streamed state events.
+        conversation._state._cached_state = {"execution_status": "running"}
+
+        server_events = [
+            ConversationStateUpdateEvent(key=f"key-{i}", value={"i": i}).model_dump()
+            for i in range(2)
+        ]
+        original_side_effect = mock_client_instance.request.side_effect
+
+        def request_side_effect(method, url, **kwargs):
+            if method == "GET" and "/events/search" in url:
+                return self.create_mock_events_response(server_events)
+            return original_side_effect(method, url, **kwargs)
+
+        mock_client_instance.request.side_effect = request_side_effect
+
+        assert conversation.sync() == 2
+        assert len(conversation.state.events) == 2
+        assert conversation._state._cached_state is None
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_run_syncs_events_after_completion(self, mock_ws_client):
+        """run(blocking=True) must refresh events from REST before returning."""
+        conversation_id = str(uuid.uuid4())
+        mock_client_instance = self.setup_mock_client(conversation_id=conversation_id)
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        initial_sync_calls = len(
+            [
+                call
+                for call in mock_client_instance.request.call_args_list
+                if call[0][0] == "GET" and "/events/search" in call[0][1]
+            ]
+        )
+
+        conversation.run()
+
+        final_sync_calls = len(
+            [
+                call
+                for call in mock_client_instance.request.call_args_list
+                if call[0][0] == "GET" and "/events/search" in call[0][1]
+            ]
+        )
+        assert final_sync_calls > initial_sync_calls
+        assert conversation._state._cached_state is None

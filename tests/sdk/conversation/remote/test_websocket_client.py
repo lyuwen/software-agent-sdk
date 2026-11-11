@@ -1,10 +1,12 @@
 """Tests for WebSocketCallbackClient."""
 
+import asyncio
 import time
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
+import websockets
 
 from openhands.sdk.conversation.impl.remote_conversation import WebSocketCallbackClient
 from openhands.sdk.event.llm_convertible import MessageEvent
@@ -124,3 +126,30 @@ def test_websocket_client_callback_invocation(mock_event):
 
     assert len(callback_events) == 1
     assert callback_events[0].id == mock_event.id
+
+
+def test_websocket_client_disables_message_size_limit():
+    """The client must not reject large events with close code 1009."""
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=lambda event: None,
+    )
+    assert client.max_message_size is None
+
+    url, kwargs = {}, {}
+
+    def fake_connect(ws_url, **connect_kwargs):
+        url["value"] = ws_url
+        kwargs.update(connect_kwargs)
+        client._stop.set()
+        raise websockets.exceptions.ConnectionClosedError(None, None)
+
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        side_effect=fake_connect,
+    ):
+        asyncio.run(client._client_loop())
+
+    assert url["value"].endswith("/sockets/events/test-conv-id")
+    assert kwargs["max_size"] is None

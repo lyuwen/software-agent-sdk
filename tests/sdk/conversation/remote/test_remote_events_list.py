@@ -177,3 +177,22 @@ def test_remote_events_list_empty(mock_client, conversation_id):
 
     with pytest.raises(IndexError):
         _ = events_list[0]
+
+
+def test_remote_events_list_sync_replaces_cache_with_server_events(
+    mock_client, conversation_id
+):
+    """sync() downloads the full event log and replaces the local cache."""
+    initial_events = [create_mock_event("event-1")]
+    mock_client.request.return_value = create_mock_api_response(initial_events)
+    events_list = RemoteEventsList(mock_client, conversation_id)
+
+    # The server now has one more event (e.g. after a run finished) and the
+    # cache contains a stale id that no longer exists.
+    updated_events = initial_events + [create_mock_event("event-2")]
+    mock_client.request.return_value = create_mock_api_response(updated_events)
+    events_list._cached_event_ids.add("stale-event")
+
+    assert events_list.sync() == 2
+    assert [event.id for event in events_list] == ["event-1", "event-2"]
+    assert events_list._cached_event_ids == {"event-1", "event-2"}
