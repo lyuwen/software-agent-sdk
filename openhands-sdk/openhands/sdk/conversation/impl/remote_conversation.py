@@ -1,4 +1,5 @@
 import asyncio
+import bisect
 import json
 import os
 import threading
@@ -6,7 +7,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, SupportsIndex, overload
+from typing import SupportsIndex, overload
 from urllib.parse import urlparse
 
 import httpx
@@ -565,7 +566,6 @@ class RemoteConversation(BaseConversation):
     _hook_processor: HookEventProcessor | None
     _cleanup_initiated: bool
     _terminal_status_queue: Queue[str]  # Thread-safe queue for terminal status from WS
-    delete_on_close: bool = False
 
     def __init__(
         self,
