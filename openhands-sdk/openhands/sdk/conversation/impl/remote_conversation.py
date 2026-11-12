@@ -95,6 +95,13 @@ def _send_request(
 # (4001 = authentication failed, 4004 = conversation/agent server not found).
 FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
 
+# Maximum size of a single incoming event message. The websockets default of
+# 1 MiB is far too small: one tool observation can embed whole files or
+# multi-MB command output (the largest event observed in evaluation logs was
+# ~63 MB). 256 MiB bounds client-side memory while leaving ample headroom.
+# Pass ``None`` to disable the limit entirely.
+DEFAULT_WS_MAX_MESSAGE_SIZE = 256 * 1024 * 1024
+
 
 def _websocket_close_code(exc: ConnectionClosed) -> int | None:
     """Return the close code carried by a ConnectionClosed exception, if any."""
@@ -118,11 +125,9 @@ class WebSocketCallbackClient:
     _stop: threading.Event
     _ready: threading.Event
 
-    # Maximum size (bytes) of an incoming WebSocket message. Set to None to
-    # allow arbitrarily large events: a single observation can embed whole
-    # files or multi-MB command output, and the websockets default (1 MiB)
-    # would reject the frame with close code 1009 and kill the event stream.
-    max_message_size: int | None = None
+    # Maximum size (bytes) of an incoming WebSocket message. Kept well above
+    # the largest observed events for headroom; ``None`` disables the limit.
+    max_message_size: int | None = DEFAULT_WS_MAX_MESSAGE_SIZE
 
     def __init__(
         self,
@@ -130,7 +135,7 @@ class WebSocketCallbackClient:
         conversation_id: str,
         callback: ConversationCallbackType,
         api_key: str | None = None,
-        max_message_size: int | None = None,
+        max_message_size: int | None = DEFAULT_WS_MAX_MESSAGE_SIZE,
         on_reconnect: Callable[[], object] | None = None,
     ):
         self.host = host

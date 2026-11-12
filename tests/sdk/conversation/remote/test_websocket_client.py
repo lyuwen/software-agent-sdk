@@ -132,15 +132,14 @@ def test_websocket_client_callback_invocation(mock_event):
     assert callback_events[0].id == mock_event.id
 
 
-def test_websocket_client_disables_message_size_limit():
-    """The client must not reject large events with close code 1009."""
+def _capture_connect_kwargs(**client_kwargs):
+    """Connect once (raising a close) and return the kwargs passed to connect()."""
     client = WebSocketCallbackClient(
         host="http://localhost:8000",
         conversation_id="test-conv-id",
         callback=lambda event: None,
+        **client_kwargs,
     )
-    assert client.max_message_size is None
-
     url, kwargs = {}, {}
 
     def fake_connect(ws_url, **connect_kwargs):
@@ -156,6 +155,20 @@ def test_websocket_client_disables_message_size_limit():
         asyncio.run(client._client_loop())
 
     assert url["value"].endswith("/sockets/events/test-conv-id")
+    return client, kwargs
+
+
+def test_websocket_client_sets_large_message_size_limit():
+    """Large events are accepted, and the limit has ample headroom."""
+    client, kwargs = _capture_connect_kwargs()
+    assert client.max_message_size == 256 * 1024 * 1024
+    assert kwargs["max_size"] == 256 * 1024 * 1024
+
+
+def test_websocket_client_allows_disabling_message_size_limit():
+    """Explicitly passing None still disables the websockets default limit."""
+    client, kwargs = _capture_connect_kwargs(max_message_size=None)
+    assert client.max_message_size is None
     assert kwargs["max_size"] is None
 
 
