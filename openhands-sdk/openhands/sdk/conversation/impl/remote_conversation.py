@@ -1,21 +1,27 @@
 import asyncio
+import bisect
 import json
 import os
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from queue import Empty, Queue
 from typing import SupportsIndex, overload
 from urllib.parse import urlparse
 
 import httpx
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.base import BaseConversation, ConversationStateProtocol
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.events_list_base import EventsListBase
-from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.exceptions import (
+    ConversationRunError,
+    WebSocketConnectionError,
+)
 from openhands.sdk.conversation.secret_registry import SecretValue
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
@@ -85,6 +91,26 @@ def _send_request(
         raise e
 
 
+# WebSocket close codes that must not be retried: the session is invalid
+# (4001 = authentication failed, 4004 = conversation/agent server not found).
+FATAL_WS_CLOSE_CODES = frozenset({4001, 4004})
+
+# Maximum size of a single incoming event message. The websockets default of
+# 1 MiB is far too small: one tool observation can embed whole files or
+# multi-MB command output (the largest event observed in evaluation logs was
+# ~63 MB). 256 MiB bounds client-side memory while leaving ample headroom.
+# Pass ``None`` to disable the limit entirely.
+DEFAULT_WS_MAX_MESSAGE_SIZE = 256 * 1024 * 1024
+
+
+def _websocket_close_code(exc: ConnectionClosed) -> int | None:
+    """Return the close code carried by a ConnectionClosed exception, if any."""
+    for close_frame in (exc.rcvd, exc.sent):
+        if close_frame is not None:
+            return close_frame.code
+    return None
+
+
 class WebSocketCallbackClient:
     """Minimal WS client: connects, forwards events, retries on error."""
 
@@ -92,8 +118,16 @@ class WebSocketCallbackClient:
     conversation_id: str
     callback: ConversationCallbackType
     api_key: str | None
+    max_message_size: int | None
+    on_reconnect: Callable[[], object] | None
+    failure_reason: str | None
     _thread: threading.Thread | None
     _stop: threading.Event
+    _ready: threading.Event
+
+    # Maximum size (bytes) of an incoming WebSocket message. Kept well above
+    # the largest observed events for headroom; ``None`` disables the limit.
+    max_message_size: int | None = DEFAULT_WS_MAX_MESSAGE_SIZE
 
     def __init__(
         self,
@@ -101,17 +135,24 @@ class WebSocketCallbackClient:
         conversation_id: str,
         callback: ConversationCallbackType,
         api_key: str | None = None,
+        max_message_size: int | None = DEFAULT_WS_MAX_MESSAGE_SIZE,
+        on_reconnect: Callable[[], object] | None = None,
     ):
         self.host = host
         self.conversation_id = conversation_id
         self.callback = callback
         self.api_key = api_key
+        self.max_message_size = max_message_size
+        self.on_reconnect = on_reconnect
+        self.failure_reason = None
         self._thread = None
         self._stop = threading.Event()
+        self._ready = threading.Event()
 
     def start(self) -> None:
         if self._thread:
             return
+        self.failure_reason = None
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -122,6 +163,38 @@ class WebSocketCallbackClient:
         self._stop.set()
         self._thread.join(timeout=5)
         self._thread = None
+
+    def wait_until_ready(self, timeout: float | None = None) -> bool:
+        """Wait for WebSocket subscription to complete.
+
+        The server sends a ConversationStateUpdateEvent immediately after
+        subscription completes. This method blocks until that event is received,
+        the client is stopped, or the timeout expires.
+
+        Args:
+            timeout: Maximum time to wait in seconds. None means wait forever.
+
+        Returns:
+            True if the WebSocket is ready, False if stopped or timeout expired.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            # Calculate remaining timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                wait_timeout = min(0.05, remaining)
+            else:
+                wait_timeout = 0.05
+
+            # Wait efficiently using Event.wait() instead of sleep
+            if self._ready.wait(timeout=wait_timeout):
+                return True
+
+            # Check if stopped
+            if self._stop.is_set():
+                return False
 
     def _run(self) -> None:
         try:
@@ -144,26 +217,83 @@ class WebSocketCallbackClient:
             ws_url += f"?session_api_key={self.api_key}"
 
         delay = 1.0
+        has_connected = False
         while not self._stop.is_set():
             try:
-                async with websockets.connect(ws_url) as ws:
+                async with websockets.connect(
+                    ws_url, max_size=self.max_message_size
+                ) as ws:
                     delay = 1.0
+                    connection_ready = False
                     async for message in ws:
                         if self._stop.is_set():
                             break
                         try:
                             event = Event.model_validate(json.loads(message))
+
+                            # The server sends a ConversationStateUpdateEvent
+                            # immediately after subscription completes. Use it as
+                            # the connection-ready signal and, for reconnects,
+                            # replay the events missed while disconnected.
+                            if (
+                                isinstance(event, ConversationStateUpdateEvent)
+                                and not connection_ready
+                            ):
+                                connection_ready = True
+                                if has_connected:
+                                    await self._handle_reconnect()
+                                else:
+                                    has_connected = True
+                                    self._ready.set()
+
                             self.callback(event)
                         except Exception:
                             logger.exception(
                                 "ws_event_processing_error", stack_info=True
                             )
-            except websockets.exceptions.ConnectionClosed:
-                break
+            except ConnectionClosed as exc:
+                close_code = _websocket_close_code(exc)
+                if close_code == 1009:
+                    # The server sent a message larger than max_message_size.
+                    # The connection is unusable; reconnect would hit the same
+                    # frame again, so stop and surface the reason.
+                    self.failure_reason = (
+                        "WebSocket message too big (close code 1009) for "
+                        f"conversation {self.conversation_id}; the SDK receive "
+                        f"limit is {self.max_message_size} bytes."
+                    )
+                    logger.error(self.failure_reason)
+                    self._stop.set()
+                    break
+                if close_code in FATAL_WS_CLOSE_CODES:
+                    logger.debug("ws_connection_closed_fatal", exc_info=True)
+                    self._stop.set()
+                    break
+                logger.debug("ws_connection_closed_retry", exc_info=True)
+                await self._sleep_before_retry(delay)
+                delay = min(delay * 2, 30.0)
             except Exception:
                 logger.debug("ws_connect_retry", exc_info=True)
-                await asyncio.sleep(delay)
+                await self._sleep_before_retry(delay)
                 delay = min(delay * 2, 30.0)
+
+    async def _handle_reconnect(self) -> None:
+        """Notify the owner that the stream reconnected after a gap."""
+        if self.on_reconnect is None:
+            return
+        try:
+            await asyncio.to_thread(self.on_reconnect)
+        except Exception:
+            logger.exception("ws_reconnect_callback_error", stack_info=True)
+
+    async def _sleep_before_retry(self, delay: float) -> None:
+        """Sleep for ``delay`` seconds, waking early if the client is stopped."""
+        deadline = time.monotonic() + delay
+        while not self._stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.1, remaining))
 
 
 class RemoteEventsList(EventsListBase):
@@ -188,11 +318,9 @@ class RemoteEventsList(EventsListBase):
         # Initial fetch to sync existing events
         self._do_full_sync()
 
-    def _do_full_sync(self) -> None:
-        """Perform a full sync with the remote API."""
-        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
-
-        events = []
+    def _fetch_all_events(self) -> list[Event]:
+        """Fetch every event of this conversation from the REST API."""
+        events: list[Event] = []
         page_id = None
 
         while True:
@@ -214,18 +342,87 @@ class RemoteEventsList(EventsListBase):
                 break
             page_id = data["next_page_id"]
 
-        self._cached_events = events
-        self._cached_event_ids.update(e.id for e in events)
-        logger.debug(f"Full sync completed, {len(events)} events cached")
+        return events
+
+    def sync(self) -> int:
+        """Download all conversation events from the agent server.
+
+        The WebSocket stream is best effort: events can be missed when the
+        socket is not subscribed yet (e.g. the initial user message) or when it
+        drops mid-run. This method fetches the complete event log through the
+        REST API instead, without depending on the WebSocket, and replaces the
+        local cache with it.
+
+        Call it after a run (or whenever the stream may have missed events) to
+        make the local event list authoritative. Returns the number of events
+        currently cached.
+        """
+        events = self._fetch_all_events()
+        with self._lock:
+            self._cached_events = events
+            self._cached_event_ids = {e.id for e in events}
+        logger.debug(f"Synced {len(events)} events for {self._conversation_id}")
+        return len(events)
+
+    def _do_full_sync(self) -> None:
+        """Perform a full sync with the remote API (see :meth:`sync`)."""
+        logger.debug(f"Performing full sync for conversation {self._conversation_id}")
+        self.sync()
+        logger.debug(f"Full sync completed, {len(self)} events cached")
+
+    def reconcile(self) -> int:
+        """Reconcile local cache with server by fetching and merging events.
+
+        This method fetches all events from the server and merges them with
+        the local cache, deduplicating by event ID. This ensures no events
+        are missed due to race conditions between REST sync and WebSocket
+        subscription.
+
+        Returns:
+            Number of new events added during reconciliation.
+        """
+        logger.debug(
+            f"Performing reconciliation sync for conversation {self._conversation_id}"
+        )
+
+        try:
+            events = self._fetch_all_events()
+        except Exception as e:
+            logger.warning(f"Failed to fetch events during reconciliation: {e}")
+            return 0
+
+        # Merge events into cache, acquiring lock once for all events
+        added_count = 0
+        with self._lock:
+            for event in events:
+                if event.id not in self._cached_event_ids:
+                    self._add_event_unsafe(event)
+                    added_count += 1
+
+        logger.debug(
+            f"Reconciliation completed, {added_count} new events added "
+            f"(total: {len(self._cached_events)})"
+        )
+        return added_count
+
+    def _add_event_unsafe(self, event: Event) -> None:
+        """Add event to cache without acquiring lock (caller must hold lock)."""
+        # Use bisect with key function for O(log N) insertion
+        # This ensures events are always ordered correctly even if
+        # WebSocket delivers them out of order
+        insert_pos = bisect.bisect_right(
+            self._cached_events, event.timestamp, key=lambda e: e.timestamp
+        )
+        self._cached_events.insert(insert_pos, event)
+        self._cached_event_ids.add(event.id)
+        logger.debug(f"Added event {event.id} to local cache at position {insert_pos}")
 
     def add_event(self, event: Event) -> None:
         """Add a new event to the local cache (called by WebSocket callback)."""
         with self._lock:
             # Check if event already exists to avoid duplicates
             if event.id not in self._cached_event_ids:
-                self._cached_events.append(event)
-                self._cached_event_ids.add(event.id)
-                logger.debug(f"Added event {event.id} to local cache")
+                self._add_event_unsafe(event)
 
     def append(self, event: Event) -> None:
         """Add a new event to the list (for compatibility with EventLog interface)."""
@@ -439,6 +636,7 @@ class RemoteConversation(BaseConversation):
     _client: httpx.Client
     _hook_processor: HookEventProcessor | None
     _cleanup_initiated: bool
+    _terminal_status_queue: Queue[str]  # Thread-safe queue for terminal status from WS
 
     def __init__(
         self,
@@ -456,6 +654,7 @@ class RemoteConversation(BaseConversation):
             type[ConversationVisualizerBase] | ConversationVisualizerBase | None
         ) = DefaultConversationVisualizer,
         secrets: Mapping[str, SecretValue] | None = None,
+        enable_websocket: bool = True,
         **_: object,
     ) -> None:
         """Remote conversation proxy that talks to an agent server.
@@ -479,6 +678,10 @@ class RemoteConversation(BaseConversation):
                        - ConversationVisualizerBase instance: Use custom visualizer
                        - None: No visualization
             secrets: Optional secrets to initialize the conversation with
+            enable_websocket: Whether to stream events over a WebSocket. When
+                       False, the local event list is only refreshed by
+                       :meth:`RemoteConversation.sync` (REST API) -- useful when
+                       the WebSocket stream cannot be relied upon.
         """
         super().__init__()  # Initialize base class with span tracking
         self.agent = agent
@@ -488,6 +691,7 @@ class RemoteConversation(BaseConversation):
         self._client = workspace.client
         self._hook_processor = None
         self._cleanup_initiated = False
+        self._terminal_status_queue: Queue[str] = Queue()
 
         should_create = conversation_id is None
         if conversation_id is not None:
@@ -585,17 +789,59 @@ class RemoteConversation(BaseConversation):
             # No visualization (visualizer is None)
             self._visualizer = None
 
-        # Compose all callbacks into a single callback
-        composed_callback = BaseConversation.compose_callbacks(self._callbacks)
+        # Add a callback that signals when run completes via WebSocket
+        # This ensures we wait for all events to be delivered before run() returns
+        def run_complete_callback(event: Event) -> None:
+            if isinstance(event, ConversationStateUpdateEvent):
+                if event.key == "execution_status":
+                    try:
+                        status = ConversationExecutionStatus(event.value)
+                        if status.is_terminal():
+                            self._terminal_status_queue.put(event.value)
+                    except ValueError:
+                        pass  # Unknown status value, ignore
 
-        # Initialize WebSocket client for callbacks
-        self._ws_client = WebSocketCallbackClient(
-            host=self.workspace.host,
-            conversation_id=str(self._id),
-            callback=composed_callback,
-            api_key=self.workspace.api_key,
-        )
-        self._ws_client.start()
+        # Compose all callbacks into a single callback
+        all_callbacks = self._callbacks + [run_complete_callback]
+        composed_callback = BaseConversation.compose_callbacks(all_callbacks)
+
+        # Initialize WebSocket client for callbacks unless the caller opted out
+        # of WebSocket event streaming (in which case sync() is the only way to
+        # update the local event list).
+        if enable_websocket:
+            self._ws_client = WebSocketCallbackClient(
+                host=self.workspace.host,
+                conversation_id=str(self._id),
+                callback=composed_callback,
+                api_key=self.workspace.api_key,
+                on_reconnect=self._on_ws_reconnect,
+            )
+            self._ws_client.start()
+
+            # Wait for WebSocket subscription to complete before allowing
+            # operations. This ensures events emitted during send_message()
+            # are not missed. The server sends a ConversationStateUpdateEvent
+            # after subscription.
+            ws_timeout = 30.0
+            if not self._ws_client.wait_until_ready(timeout=ws_timeout):
+                failure_reason = self._ws_client.failure_reason
+                try:
+                    self._ws_client.stop()
+                except Exception:
+                    pass
+                finally:
+                    self._ws_client = None
+                raise WebSocketConnectionError(
+                    conversation_id=self._id,
+                    timeout=ws_timeout,
+                    message=failure_reason,
+                )
+
+            # Reconcile events after WebSocket is ready to catch any events
+            # emitted between the initial REST sync and the subscription.
+            self._state.events.reconcile()
+        else:
+            self._ws_client = None
 
         # Initialize secrets if provided
         if secrets:
@@ -717,6 +963,14 @@ class RemoteConversation(BaseConversation):
         Raises:
             ConversationRunError: If the run fails or times out.
         """
+        # Drain any stale terminal status events from previous runs.
+        # This prevents stale events from causing early returns.
+        while True:
+            try:
+                self._terminal_status_queue.get_nowait()
+            except Empty:
+                break
+
         # Trigger a run on the server using the dedicated run endpoint.
         # Let the server tell us if it's already running (409), avoiding an extra GET.
         try:
@@ -738,16 +992,71 @@ class RemoteConversation(BaseConversation):
 
         if blocking:
             self._wait_for_run_completion(poll_interval, timeout)
+            # The WebSocket event stream is best effort (it can lose events
+            # while the client is still subscribing or if the socket drops), so
+            # refresh the local history from the authoritative REST event store
+            # before returning. This keeps callers that dump the conversation
+            # (e.g. benchmarks) from observing a truncated history.
+            try:
+                self.sync()
+            except Exception:
+                logger.warning(
+                    "Failed to sync conversation events after run", exc_info=True
+                )
+
+    def _on_ws_reconnect(self) -> None:
+        """Reconcile events and cached state after the WebSocket reconnects.
+
+        Events published while the socket was disconnected are only available
+        through the REST API, so merge them back into the local event list and
+        force the cached conversation state to be refetched from the server.
+        """
+        self._state.events.reconcile()
+        with self._state._lock:
+            self._state._cached_state = None
+
+    def sync(self) -> int:
+        """Download all conversation events and state from the agent server.
+
+        Unlike the WebSocket stream this only uses the REST API, so it is not
+        affected by missed events (e.g. the initial user message when the
+        socket was not yet subscribed, or events produced while the socket was
+        disconnected). The local event list is replaced with the server's full
+        event log and the cached conversation state is invalidated so it is
+        refetched on next access.
+
+        Call it after a run, or from a polling loop when WebSocket event
+        streaming is disabled (``enable_websocket=False``).
+
+        Returns:
+            The number of events in the conversation after the sync.
+        """
+        count: int = self._state.events.sync()
+        with self._state._lock:
+            # Force the state (status, stats, token usages) to be refetched from
+            # the REST API instead of the stale streamed snapshot.
+            self._state._cached_state = None
+        return count
 
     def _wait_for_run_completion(
         self,
         poll_interval: float = 1.0,
         timeout: float = 1800.0,
     ) -> None:
-        """Poll the server until the conversation is no longer running.
+        """Wait for the conversation run to complete.
+
+        This method waits for the run to complete by listening for the terminal
+        status event via WebSocket. This ensures all events are delivered before
+        returning, avoiding the race condition where polling sees "finished"
+        status before WebSocket delivers the final events.
+
+        As a fallback, it also polls the server periodically. If the WebSocket
+        is delayed or disconnected, we return after multiple consecutive polls
+        show a terminal status, and reconcile events to catch any that were
+        missed via WebSocket.
 
         Args:
-            poll_interval: Time in seconds between status polls.
+            poll_interval: Time in seconds between status polls (fallback).
             timeout: Maximum time in seconds to wait.
 
         Raises:
@@ -756,6 +1065,14 @@ class RemoteConversation(BaseConversation):
                 responses are retried until timeout.
         """
         start_time = time.monotonic()
+        consecutive_terminal_polls = 0
+        # Return after this many consecutive terminal polls (fallback for WS issues).
+        # We use 3 polls to balance latency vs reliability:
+        # - 1 poll could be a transient state during shutdown
+        # - 2 polls might still catch a race condition
+        # - 3 polls (with default 1s interval = 3s total) provides high confidence
+        #   that the run is truly complete while keeping fallback latency reasonable
+        TERMINAL_POLL_THRESHOLD = 3
 
         while True:
             elapsed = time.monotonic() - start_time
@@ -768,20 +1085,57 @@ class RemoteConversation(BaseConversation):
                     ),
                 )
 
+            # Wait for either:
+            # 1. WebSocket delivers terminal status event (preferred)
+            # 2. Poll interval expires (fallback - check status via REST)
+            try:
+                ws_status = self._terminal_status_queue.get(timeout=poll_interval)
+                # Handle ERROR/STUCK states - raises ConversationRunError
+                self._handle_conversation_status(ws_status)
+
+                logger.info(
+                    "Run completed via WebSocket notification "
+                    "(status: %s, elapsed: %.1fs)",
+                    ws_status,
+                    elapsed,
+                )
+                return
+            except Empty:
+                pass  # Queue.get() timed out, fall through to REST polling
+
+            # Poll the server for status as a health check and fallback.
+            # This catches ERROR/STUCK states that need immediate attention,
+            # and provides a fallback if WebSocket is delayed/disconnected.
             try:
                 status = self._poll_status_once()
             except Exception as exc:
                 self._handle_poll_exception(exc)
+                consecutive_terminal_polls = 0  # Reset on error
             else:
-                if self._handle_conversation_status(status):
-                    logger.info(
-                        "Run completed with status: %s (elapsed: %.1fs)",
-                        status,
-                        elapsed,
-                    )
-                    return
+                # Raises ConversationRunError for ERROR/STUCK states
+                self._handle_conversation_status(status)
 
-            time.sleep(poll_interval)
+                # Track consecutive terminal polls as a fallback for WS issues.
+                # If WebSocket is delayed/disconnected, we return after multiple
+                # consecutive polls confirm the terminal status.
+                if status and ConversationExecutionStatus(status).is_terminal():
+                    consecutive_terminal_polls += 1
+                    if consecutive_terminal_polls >= TERMINAL_POLL_THRESHOLD:
+                        logger.info(
+                            "Run completed via REST fallback after %d consecutive "
+                            "terminal polls (status: %s, elapsed: %.1fs). "
+                            "Reconciling events...",
+                            consecutive_terminal_polls,
+                            status,
+                            elapsed,
+                        )
+                        # Reconcile events to catch any that were missed via WS.
+                        # This is only called in the fallback path, so it doesn't
+                        # add overhead in the common case where WS works.
+                        self._state.events.reconcile()
+                        return
+                else:
+                    consecutive_terminal_polls = 0
 
     def _poll_status_once(self) -> str | None:
         """Fetch the current execution status from the remote conversation."""

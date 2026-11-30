@@ -1,12 +1,18 @@
 """Tests for WebSocketCallbackClient."""
 
+import asyncio
+import json
 import time
 from datetime import datetime
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import websockets
+from websockets.exceptions import ConnectionClosed
+from websockets.frames import Close
 
 from openhands.sdk.conversation.impl.remote_conversation import WebSocketCallbackClient
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent
 from openhands.sdk.llm import Message, TextContent
 
@@ -124,3 +130,160 @@ def test_websocket_client_callback_invocation(mock_event):
 
     assert len(callback_events) == 1
     assert callback_events[0].id == mock_event.id
+
+
+def _capture_connect_kwargs(**client_kwargs):
+    """Connect once (raising a close) and return the kwargs passed to connect()."""
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=lambda event: None,
+        **client_kwargs,
+    )
+    url, kwargs = {}, {}
+
+    def fake_connect(ws_url, **connect_kwargs):
+        url["value"] = ws_url
+        kwargs.update(connect_kwargs)
+        client._stop.set()
+        raise websockets.exceptions.ConnectionClosedError(None, None)
+
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        side_effect=fake_connect,
+    ):
+        asyncio.run(client._client_loop())
+
+    assert url["value"].endswith("/sockets/events/test-conv-id")
+    return client, kwargs
+
+
+def test_websocket_client_sets_large_message_size_limit():
+    """Large events are accepted, and the limit has ample headroom."""
+    client, kwargs = _capture_connect_kwargs()
+    assert client.max_message_size == 256 * 1024 * 1024
+    assert kwargs["max_size"] == 256 * 1024 * 1024
+
+
+def test_websocket_client_allows_disabling_message_size_limit():
+    """Explicitly passing None still disables the websockets default limit."""
+    client, kwargs = _capture_connect_kwargs(max_message_size=None)
+    assert client.max_message_size is None
+    assert kwargs["max_size"] is None
+
+
+def _state_update_payload() -> str:
+    return json.dumps(
+        ConversationStateUpdateEvent(
+            key="execution_status", value="running"
+        ).model_dump(mode="json")
+    )
+
+
+class _FakeServerConnection:
+    """Async context manager/iterator standing in for a websockets connection."""
+
+    def __init__(self, payloads, close_with=None, client=None):
+        self._payloads = list(payloads)
+        self._close_with = close_with
+        self._client = client
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._payloads:
+            return self._payloads.pop(0)
+        if self._close_with is not None:
+            raise self._close_with
+        if self._client is not None:
+            self._client._stop.set()
+        raise StopAsyncIteration
+
+
+def test_websocket_client_stops_on_message_too_big():
+    """Close code 1009 stops the stream and records a failure reason."""
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=lambda event: None,
+    )
+    attempts = []
+
+    def fake_connect(ws_url, **kwargs):
+        attempts.append(kwargs)
+        raise ConnectionClosed(Close(1009, "frame exceeds limit"), None)
+
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        side_effect=fake_connect,
+    ):
+        asyncio.run(client._client_loop())
+
+    assert len(attempts) == 1
+    assert client._stop.is_set()
+    assert client.failure_reason is not None
+    assert "1009" in client.failure_reason
+
+
+def test_websocket_client_stops_on_fatal_close():
+    """Authentication failures (4001) must not be retried."""
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=lambda event: None,
+    )
+    attempts = []
+
+    def fake_connect(ws_url, **kwargs):
+        attempts.append(kwargs)
+        raise ConnectionClosed(Close(4001, "authentication failed"), None)
+
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        side_effect=fake_connect,
+    ):
+        asyncio.run(client._client_loop())
+
+    assert len(attempts) == 1
+    assert client._stop.is_set()
+
+
+def test_websocket_client_reconnects_and_calls_on_reconnect():
+    """A non-fatal close reconnects the stream and invokes on_reconnect once."""
+    reconnects = []
+    delivered = []
+    client = WebSocketCallbackClient(
+        host="http://localhost:8000",
+        conversation_id="test-conv-id",
+        callback=lambda event: delivered.append(event),
+        on_reconnect=lambda: reconnects.append(1),
+    )
+    client._sleep_before_retry = AsyncMock()
+    payload = _state_update_payload()
+    attempts = []
+
+    def fake_connect(ws_url, **kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            return _FakeServerConnection(
+                [payload], close_with=ConnectionClosed(None, None), client=client
+            )
+        return _FakeServerConnection([payload], client=client)
+
+    with patch(
+        "openhands.sdk.conversation.impl.remote_conversation.websockets.connect",
+        side_effect=fake_connect,
+    ):
+        asyncio.run(client._client_loop())
+
+    assert len(attempts) == 2
+    assert client._ready.is_set()
+    assert reconnects == [1]
+    assert len(delivered) == 2

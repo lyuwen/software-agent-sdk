@@ -8,10 +8,14 @@ import pytest
 from pydantic import SecretStr
 
 from openhands.sdk.agent import Agent
-from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.conversation.exceptions import (
+    ConversationRunError,
+    WebSocketConnectionError,
+)
 from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
 from openhands.sdk.conversation.secret_registry import SecretValue
 from openhands.sdk.conversation.visualizer import DefaultConversationVisualizer
+from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.security.confirmation_policy import AlwaysConfirm
 from openhands.sdk.workspace import RemoteWorkspace
@@ -512,7 +516,12 @@ class TestRemoteConversation:
     def test_remote_conversation_run_blocking_polls_until_finished(
         self, mock_ws_client
     ):
-        """Test that blocking=True polls until status is not running."""
+        """Test that blocking=True polls until status is not running.
+
+        The implementation waits for WebSocket to deliver terminal status, but falls
+        back to REST polling if WebSocket doesn't deliver. The fallback requires 3
+        consecutive terminal polls (TERMINAL_POLL_THRESHOLD) before returning.
+        """
         # Setup mocks
         conversation_id = str(uuid.uuid4())
         mock_client_instance = self.setup_mock_client(conversation_id=conversation_id)
@@ -549,8 +558,11 @@ class TestRemoteConversation:
         conversation.run(blocking=True, poll_interval=0.01)  # Fast polling for test
 
         # Verify polling happened multiple times
-        assert poll_count[0] == 3, (
-            f"Should have polled 3 times (2 running + 1 finished), got {poll_count[0]}"
+        # With the fallback mechanism, we need 3 consecutive terminal polls:
+        # 2 running + 3 finished = 5 total polls
+        assert poll_count[0] == 5, (
+            f"Should have polled 5 times (2 running + 3 finished for fallback "
+            f"threshold), got {poll_count[0]}"
         )
 
     @patch(
@@ -992,3 +1004,149 @@ class TestRemoteConversation:
 
         # Verify trailing slash was removed and workspace host was normalized
         assert conversation.workspace.host == "http://localhost:8000"
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_enable_websocket_false_skips_websocket_client(self, mock_ws_client):
+        """enable_websocket=False must not start a WebSocket client."""
+        self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent,
+            workspace=self.workspace,
+            enable_websocket=False,
+        )
+
+        mock_ws_client.assert_not_called()
+        assert conversation._ws_client is None
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_sync_downloads_events_and_invalidates_state(self, mock_ws_client):
+        """sync() must use REST only and refresh events and cached state."""
+        from openhands.sdk.event.conversation_state import (
+            ConversationStateUpdateEvent,
+        )
+
+        mock_client_instance = self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent, workspace=self.workspace, enable_websocket=False
+        )
+        # Simulate a stale state cache populated by streamed state events.
+        conversation._state._cached_state = {"execution_status": "running"}
+
+        server_events = [
+            ConversationStateUpdateEvent(key=f"key-{i}", value={"i": i}).model_dump()
+            for i in range(2)
+        ]
+        original_side_effect = mock_client_instance.request.side_effect
+
+        def request_side_effect(method, url, **kwargs):
+            if method == "GET" and "/events/search" in url:
+                return self.create_mock_events_response(server_events)
+            return original_side_effect(method, url, **kwargs)
+
+        mock_client_instance.request.side_effect = request_side_effect
+
+        assert conversation.sync() == 2
+        assert len(conversation.state.events) == 2
+        assert conversation._state._cached_state is None
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_run_syncs_events_after_completion(self, mock_ws_client):
+        """run(blocking=True) must refresh events from REST before returning."""
+        conversation_id = str(uuid.uuid4())
+        mock_client_instance = self.setup_mock_client(conversation_id=conversation_id)
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+        initial_sync_calls = len(
+            [
+                call
+                for call in mock_client_instance.request.call_args_list
+                if call[0][0] == "GET" and "/events/search" in call[0][1]
+            ]
+        )
+
+        conversation.run()
+
+        final_sync_calls = len(
+            [
+                call
+                for call in mock_client_instance.request.call_args_list
+                if call[0][0] == "GET" and "/events/search" in call[0][1]
+            ]
+        )
+        assert final_sync_calls > initial_sync_calls
+        assert conversation._state._cached_state is None
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_initialization_wires_reconnect_handler(self, mock_ws_client):
+        """The WebSocket client must be given the reconnect handler."""
+        self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(agent=self.agent, workspace=self.workspace)
+
+        on_reconnect = mock_ws_client.call_args.kwargs["on_reconnect"]
+        assert on_reconnect == conversation._on_ws_reconnect
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_initialization_propagates_websocket_failure_reason(self, mock_ws_client):
+        """A failed subscription surfaces the recorded close reason."""
+        self.setup_mock_client()
+        mock_ws_instance = Mock()
+        mock_ws_instance.wait_until_ready.return_value = False
+        mock_ws_instance.failure_reason = (
+            "WebSocket message too big (close code 1009) for conversation x"
+        )
+        mock_ws_client.return_value = mock_ws_instance
+
+        with pytest.raises(WebSocketConnectionError, match="1009"):
+            RemoteConversation(agent=self.agent, workspace=self.workspace)
+
+        mock_ws_instance.stop.assert_called_once()
+
+    @patch(
+        "openhands.sdk.conversation.impl.remote_conversation.WebSocketCallbackClient"
+    )
+    def test_on_ws_reconnect_reconciles_events_and_invalidates_state(
+        self, mock_ws_client
+    ):
+        """Reconnect reconciles events from REST and drops the cached state."""
+        mock_client_instance = self.setup_mock_client()
+        mock_ws_client.return_value = Mock()
+
+        conversation = RemoteConversation(
+            agent=self.agent, workspace=self.workspace, enable_websocket=False
+        )
+        conversation._state._cached_state = {"execution_status": "running"}
+
+        server_events = [
+            ConversationStateUpdateEvent(key=f"key-{i}", value={"i": i}).model_dump()
+            for i in range(2)
+        ]
+        original_side_effect = mock_client_instance.request.side_effect
+
+        def request_side_effect(method, url, **kwargs):
+            if method == "GET" and "/events/search" in url:
+                return self.create_mock_events_response(server_events)
+            return original_side_effect(method, url, **kwargs)
+
+        mock_client_instance.request.side_effect = request_side_effect
+
+        conversation._on_ws_reconnect()
+
+        assert len(conversation.state.events) == 2
+        assert conversation._state._cached_state is None

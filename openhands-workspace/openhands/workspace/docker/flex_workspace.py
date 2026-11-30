@@ -233,6 +233,7 @@ class FlexWorkspace(DockerWorkspace):
             ],
             entrypoint=["/agent-server/.venv/bin/python"],
             command=[
+                "-E",
                 "-m",
                 "openhands.agent_server",
                 "--host",
