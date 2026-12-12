@@ -325,7 +325,7 @@ def _network_subnets(network_id: str) -> list[IPv4Network | IPv6Network]:
 def start_egress_sidecar(
     policy: WorkspaceNetworkPolicy,
     *,
-    host_port: int,
+    host_port: int | None = None,
     extra_ports: bool = False,
     image: str = DEFAULT_SIDECAR_IMAGE,
 ) -> EgressRuntime:
@@ -390,14 +390,19 @@ def start_egress_sidecar(
             )
 
         # 4. Sidecar owns the namespace and publishes ports on loopback only.
-        publish = ["-p", f"127.0.0.1:{host_port}:8000"]
-        if extra_ports:
-            publish += [
-                "-p",
-                f"127.0.0.1:{host_port + 1}:8001",
-                "-p",
-                f"127.0.0.1:{host_port + 2}:8002",
-            ]
+        # Plain (non-agent-server) workloads need no published service.
+        if host_port is None and extra_ports:
+            raise RuntimeError("extra_ports requires a published host_port")
+        publish: list[str] = []
+        if host_port is not None:
+            publish = ["-p", f"127.0.0.1:{host_port}:8000"]
+            if extra_ports:
+                publish += [
+                    "-p",
+                    f"127.0.0.1:{host_port + 1}:8001",
+                    "-p",
+                    f"127.0.0.1:{host_port + 2}:8002",
+                ]
         run_proc = execute_command(
             [
                 "docker",
