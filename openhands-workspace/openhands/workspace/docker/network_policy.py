@@ -115,6 +115,14 @@ class WorkspaceNetworkPolicy(BaseModel):
 
     mode: NetworkMode = "public"
     allowed_endpoints: tuple[AllowedEndpoint, ...] = Field(default=())
+    infrastructure_endpoints: tuple[AllowedEndpoint, ...] = Field(default=())
+    """Runtime infrastructure exceptions (e.g. a host-side rollout-manager proxy).
+
+    These are rendered alongside the requested mode without changing it. They
+    exist because some runners need one exact host endpoint in addition to the
+    policy: no-network/strict-no-network keep their semantics instead of being
+    promoted to static-allowlist, and strict mode does not gain the baseline.
+    """
 
     @model_validator(mode="after")
     def _mode_accepts_fields(self) -> "WorkspaceNetworkPolicy":
@@ -134,10 +142,14 @@ class WorkspaceNetworkPolicy(BaseModel):
                     "mode 'strict-no-network' must not carry allowed_endpoints; "
                     "it resolves to no external destinations"
                 )
-        if len(self.allowed_endpoints) > MAX_ENDPOINTS:
+        if self.infrastructure_endpoints and self.mode == "public":
             raise ValueError(
-                f"too many endpoints: {len(self.allowed_endpoints)} > {MAX_ENDPOINTS}"
+                "mode 'public' must not carry infrastructure_endpoints; it applies "
+                "no policy at all"
             )
+        total = len(self.allowed_endpoints) + len(self.infrastructure_endpoints)
+        if total > MAX_ENDPOINTS:
+            raise ValueError(f"too many endpoints: {total} > {MAX_ENDPOINTS}")
         return self
 
     @property
@@ -150,15 +162,17 @@ class WorkspaceNetworkPolicy(BaseModel):
         Caller entries are additive only. The unrestricted 10.0.0.0/8 baseline
         is always present except in 'strict-no-network'.
         """
-        if self.mode in ("public", "strict-no-network"):
+        if self.mode == "public":
             return ()
 
-        baseline = AllowedEndpoint(
-            destination=INTERNAL_BASELINE,
-            description="internal-llm-proxy-and-package-mirrors",
-        )
-        merged: dict[tuple, AllowedEndpoint] = {baseline.sort_key(): baseline}
-        for endpoint in self.allowed_endpoints:
+        merged: dict[tuple, AllowedEndpoint] = {}
+        if self.mode != "strict-no-network":
+            baseline = AllowedEndpoint(
+                destination=INTERNAL_BASELINE,
+                description="internal-llm-proxy-and-package-mirrors",
+            )
+            merged[baseline.sort_key()] = baseline
+        for endpoint in (*self.allowed_endpoints, *self.infrastructure_endpoints):
             merged.setdefault(endpoint.sort_key(), endpoint)
         return tuple(sorted(merged.values(), key=lambda e: e.sort_key()))
 

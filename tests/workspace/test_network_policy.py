@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from openhands.workspace.docker.network_policy import (
     INTERNAL_BASELINE,
     AllowedEndpoint,
+    MAX_ENDPOINTS,
     WorkspaceNetworkPolicy,
     parse_network_mode,
     policy_from_env,
@@ -164,3 +165,56 @@ def test_unsafe_ipv6_destinations_rejected(dest):
 def test_legitimate_ipv6_destination_accepted():
     ep = AllowedEndpoint(destination=ip_network("2001:db8::/32"))
     assert ep.destination.version == 6
+
+
+def test_no_network_can_add_exact_infrastructure_endpoint():
+    proxy = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"),
+        protocol="tcp",
+        ports=(43123,),
+        description="rollout-manager",
+    )
+    policy = WorkspaceNetworkPolicy(
+        mode="no-network", infrastructure_endpoints=(proxy,)
+    )
+    assert policy.mode == "no-network"
+    resolved = policy.resolved_endpoints()
+    assert INTERNAL_BASELINE in {endpoint.destination for endpoint in resolved}
+    assert proxy in resolved
+
+
+def test_strict_no_network_infrastructure_endpoint_keeps_baseline_out():
+    proxy = AllowedEndpoint(
+        destination=ip_network("172.17.0.1/32"),
+        protocol="tcp",
+        ports=(43123,),
+    )
+    policy = WorkspaceNetworkPolicy(
+        mode="strict-no-network", infrastructure_endpoints=(proxy,)
+    )
+    assert policy.resolved_endpoints() == (proxy,)
+
+
+def test_public_rejects_infrastructure_endpoints():
+    with pytest.raises(ValidationError, match="public"):
+        WorkspaceNetworkPolicy(
+            mode="public",
+            infrastructure_endpoints=(
+                AllowedEndpoint(destination=ip_network("172.17.0.1/32")),
+            ),
+        )
+
+
+def test_infrastructure_and_caller_endpoints_share_the_limit():
+    endpoints = tuple(
+        AllowedEndpoint(destination=ip_network(f"192.0.2.{index}/32"))
+        for index in range(MAX_ENDPOINTS)
+    )
+    with pytest.raises(ValidationError, match="too many endpoints"):
+        WorkspaceNetworkPolicy(
+            mode="static-allowlist",
+            allowed_endpoints=endpoints,
+            infrastructure_endpoints=(
+                AllowedEndpoint(destination=ip_network("172.17.0.1/32")),
+            ),
+        )
